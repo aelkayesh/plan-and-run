@@ -5,10 +5,12 @@ import { fileURLToPath } from 'node:url';
 import childProcess from 'node:child_process';
 import { acceptanceForPackage } from './acceptance-policy.mjs';
 import { legacyPostgresPreset, localDockerEndpoint } from './acceptance-postgres.mjs';
+import { assertNoSymlinkComponents, canonicalPath, writePrivateFileExclusive } from './platform-fs.mjs';
+import { inspectSavedProcessOwnership, probeProcessPresence, probeManagedGroupPresence } from './platform-process.mjs';
 
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const HASH = /^[a-f0-9]{64}$/;
-const HOST_EVIDENCE_KIND = 'site-plan-host-validation';
+const HOST_EVIDENCE_KINDS = new Set(['site-plan-host-validation', 'codex-plan-host-validation']);
 const terminal = new Set(['completed', 'failed', 'interrupted']);
 const hash = value => createHash('sha256').update(value).digest('hex');
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -16,15 +18,13 @@ function require(value, message) {
   if (!value) throw Object.assign(new Error(`Unattended cleanup unverified: ${message}`), { code: 'UNATTENDED_CLEANUP_UNVERIFIED' });
 }
 function statePath(plan, value) {
-  require(typeof value === 'string' && value.length > 0 && !value.includes('\0') && !value.split(path.sep).includes('..'), 'invalid journal path');
+  require(typeof value === 'string' && value.length > 0 && !value.includes('\0') && !value.split(/[\\/]/).includes('..'), 'invalid journal path');
   const full = path.isAbsolute(value) ? value : path.resolve(plan.root, value);
   require(full.startsWith(plan.stateDir + path.sep), 'journal or data path escapes this plan state');
-  let current = plan.root;
-  for (const part of path.relative(plan.root, full).split(path.sep)) {
-    require(part !== '..', 'journal path traversal'); current = path.join(current, part);
-    require(!fs.lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink(), 'journal/data symlink is forbidden');
-  }
-  return full;
+  return assertNoSymlinkComponents(plan.root, full, {
+    onPart: part => require(part !== '..', 'journal path traversal'),
+    onSymlink: () => require(false, 'journal/data symlink is forbidden'),
+  });
 }
 function read(plan, file) {
   file = statePath(plan, file);
@@ -42,13 +42,11 @@ function source(value) {
   require(hash(JSON.stringify(inventory)) === sha256, 'ownership evidence source inventory hash mismatch');
   return sha256;
 }
-function absent(pid) {
-  try { process.kill(pid, 0); require(false, 'recorded process or process group is still present; inspect without signalling a saved PID'); }
-  catch (error) {
-    if (error.code === 'ESRCH') return;
-    if (error.code === 'UNATTENDED_CLEANUP_UNVERIFIED') throw error;
-    require(false, `process absence could not be established (${error.code || 'unknown'}); no signal was sent`);
-  }
+function assertAbsent(probe, id) {
+  let present;
+  try { present = probe(id); }
+  catch (error) { require(false, `process absence could not be established (${error.code || 'unknown'}); no signal was sent`); }
+  require(!present, 'recorded process or process group is still present; inspect without signalling a saved PID');
 }
 function processAbsent(record, journal, helper, historical = false) {
   if (record === null || record === undefined) return;
@@ -56,7 +54,15 @@ function processAbsent(record, journal, helper, historical = false) {
     && record.id === journal.id && record.helper === helper, 'saved process ownership identity mismatch');
   // Terminal historical receipts predate this run. Their PIDs may be reused;
   // never convert those saved numbers into claims about current ownership.
-  if (!historical) for (const pid of [record.pid, -record.pgid]) absent(pid);
+  if (!historical) {
+    if (process.platform === 'win32') {
+      const ownership = inspectSavedProcessOwnership(record.pid, record.process_identity);
+      require(ownership === 'absent' || ownership === 'reused-pid', 'recorded process or process group is still present; inspect without signalling a saved PID');
+      return;
+    }
+    assertAbsent(probeProcessPresence, record.pid);
+    assertAbsent(probeManagedGroupPresence, record.pgid);
+  }
 }
 function childrenAbsent(journal, historical) {
   if (journal.owned_children === undefined) return;
@@ -66,10 +72,10 @@ function childrenAbsent(journal, historical) {
     require(child && ['server', 'browser'].includes(child.kind) && Number.isSafeInteger(child.pid) && child.pid > 1
       && Number.isSafeInteger(child.pgid) && child.pgid > 1 && (!journal.process || child.pgid === journal.process.pgid),
     'owned child process identity is malformed');
-    groups.add(child.pgid); if (!historical) absent(child.pid);
+    groups.add(child.pgid); if (!historical) assertAbsent(probeProcessPresence, child.pid);
   }
   require(groups.size <= 1, 'owned browser children have mismatched helper groups');
-  if (!historical) for (const group of groups) absent(-group);
+  if (!historical) for (const group of groups) assertAbsent(probeManagedGroupPresence, group);
 }
 function fixtureClean(fixture, cleanup, { kind, packageId, planHash, purpose, historical = false }) {
   if (!fixture) { require(!cleanup, 'cleanup record has no owned fixture'); return; }
@@ -86,7 +92,7 @@ function fixtureClean(fixture, cleanup, { kind, packageId, planHash, purpose, hi
   require(typeof fixture.docker_endpoint === 'string' && endpoint === fixture.docker_endpoint, 'current fixture Docker endpoint ownership changed');
   // Fixed read-only inventory only. A failed daemon query is never absence.
   const result = childProcess.spawnSync('docker', ['container', 'ls', '--all', '--quiet', '--no-trunc', '--filter', `id=${fixture.container_id}`],
-    { encoding: 'utf8', timeout: 30000, maxBuffer: 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], shell: false });
+    { encoding: 'utf8', timeout: 30000, maxBuffer: 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'], shell: false, windowsHide: true });
   require(!result.error && !result.signal && result.status === 0 && typeof result.stdout === 'string', 'current fixture absence inspection failed; no resources were changed');
   require(result.stdout.trim() === '', 'owned PostgreSQL fixture remains in current Docker inventory');
 }
@@ -125,7 +131,8 @@ function gateJournal(plan, ref, packageId, gate, acceptedSource, expectedRecord,
   require(same(journal.gate, gate), 'strict journal capability/gate identity mismatch');
   const sourceHash = source(journal.source);
   if (acceptedSource) require(sourceHash === acceptedSource, 'accepted package and cleanup journal source identities differ');
-  processAbsent(journal.process, journal, fileURLToPath(new URL('./acceptance-helper.mjs', import.meta.url)), historical);
+  const helper = fileURLToPath(new URL('./acceptance-helper.mjs', import.meta.url));
+  processAbsent(journal.process, journal, process.platform === 'win32' ? canonicalPath(helper) : helper, historical);
   childrenAbsent(journal, historical);
   require(!journal.fixture || gate.capability === 'synthetic-postgres', 'fixture exists outside its strict PostgreSQL capability');
   require(journal.fixture_phase === undefined || journal.fixture, 'fixture creation phase lacks a verifiable owned fixture identity');
@@ -153,7 +160,7 @@ export function sealAcceptanceCleanupJournal(plan, packageId, gate, record) {
   if (fs.existsSync(snapshotFile)) {
     read(plan, snapshotFile);
     require(fs.readFileSync(snapshotFile).equals(bytes), 'existing cleanup snapshot differs');
-  } else fs.writeFileSync(snapshotFile, bytes, { flag: 'wx', mode: 0o600 });
+  } else writePrivateFileExclusive(snapshotFile, bytes);
   return { journal_snapshot_file: path.relative(plan.root, snapshotFile), journal_snapshot_sha256: sha256 };
 }
 function hostJournal(plan, pending, packageId, historical = false) {
@@ -163,14 +170,15 @@ function hostJournal(plan, pending, packageId, historical = false) {
     'host cleanup recipe is not the pending reviewed capability');
   const purpose = { 'access-postgres': 'package-02', 'access-policy-postgres': 'package-03' }[journal.recipe_id];
   require(journal.recipe_id === 'npm-checks' || purpose === `package-${packageId}`, 'host cleanup recipe/package mismatch');
-  processAbsent(journal.process, journal, fileURLToPath(new URL('./host-validation-helper.mjs', import.meta.url)), historical);
+  const helper = fileURLToPath(new URL('./host-validation-helper.mjs', import.meta.url));
+  processAbsent(journal.process, journal, process.platform === 'win32' ? canonicalPath(helper) : helper, historical);
   require(journal.owned_children === undefined, 'legacy host journal contains unknown owned children');
   require(!journal.postgresql?.fixture || purpose, 'PostgreSQL fixture exists outside its host recipe');
   fixtureClean(journal.postgresql?.fixture, journal.postgresql?.cleanup, { kind: 'disposable-postgresql', purpose, historical });
   require(!pending.file || journal.evidence_file, 'pending host evidence is absent from cleanup journal');
   if (journal.evidence_file) {
     const { file: evidenceFile, value: evidence } = read(plan, journal.evidence_file);
-    require(path.dirname(file) === path.dirname(evidenceFile) && evidence.schema_version === 1 && evidence.kind === HOST_EVIDENCE_KIND
+    require(path.dirname(file) === path.dirname(evidenceFile) && evidence.schema_version === 1 && HOST_EVIDENCE_KINDS.has(evidence.kind)
       && evidence.root === plan.root && evidence.package_id === packageId && evidence.plan_hash === plan.planHash
       && evidence.automatic?.id === journal.id && evidence.automatic?.recipe_id === journal.recipe_id && evidence.automatic?.cleanup_verified === true,
     'host journal/evidence ownership or cleanup mismatch');
@@ -184,7 +192,7 @@ function hostJournal(plan, pending, packageId, historical = false) {
 // This is a read-only completion gate, not reconciliation. The running parent
 // owns cancellation. A failed/unknown observation preserves its lock and files.
 export function verifyUnattendedCleanup(plan, { historicalCompleted = [], historicalStrictJournals } = {}) {
-  require(plan && fs.realpathSync(plan.root) === plan.root && HASH.test(plan.planHash || '')
+  require(plan && canonicalPath(plan.root) === plan.root && HASH.test(plan.planHash || '')
     && plan.stateDir === path.join(plan.root, '.codex-plan-runner', plan.manifest.plan_id), 'cleanup plan identity mismatch');
   const historicalRefs = historicalStrictJournals === undefined ? null : new Set(historicalStrictJournals.map(ref => statePath(plan, ref)));
   const historical = new Set(historicalCompleted), journals = [], seen = new Map(), skipped = [];

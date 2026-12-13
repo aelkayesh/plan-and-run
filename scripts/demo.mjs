@@ -65,15 +65,21 @@ process.stdin.on('end', () => {
 `;
 
 function main() {
-  if (!['darwin', 'linux'].includes(process.platform)) throw new Error('This demo supports macOS and Linux.');
+  if (!['darwin', 'linux', 'win32'].includes(process.platform)) throw new Error('This demo supports macOS, Linux, and Windows.');
   const [major, minor] = process.versions.node.split('.').map(Number);
   if (major < 22 || (major === 22 && minor < 13)) throw new Error('Node.js 22.13 or later is required.');
-  const container = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'plan-and-run-demo-')));
+  const container = (process.platform === 'win32' ? fs.realpathSync.native : fs.realpathSync)(fs.mkdtempSync(path.join(os.tmpdir(), 'plan-and-run-demo-')));
   let root = path.join(container, 'original-project');
   const temporarySkill = path.join(container, 'temporary-skill');
   const authHome = path.join(container, 'empty-codex-config');
   // Keep credentials and custom auth helpers out of this fake-worker fixture.
+  const winEnv = process.platform === 'win32'
+    ? Object.fromEntries(['SystemRoot', 'WINDIR', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP', 'USERPROFILE', 'LOCALAPPDATA', 'APPDATA', 'OS', 'ProgramFiles', 'ProgramFiles(x86)', 'CommonProgramFiles', 'ProgramData', 'HOMEDRIVE', 'HOMEPATH', 'PROCESSOR_ARCHITECTURE', 'NUMBER_OF_PROCESSORS']
+        .filter(k => process.env[k] !== undefined).map(k => [k, process.env[k]]))
+    : {};
+  const nullDevice = process.platform === 'win32' ? 'NUL' : '/dev/null';
   const env = {
+    ...winEnv,
     PATH: process.env.PATH,
     LANG: 'C',
     CODEX_HOME: authHome,
@@ -81,10 +87,10 @@ function main() {
     CODEX_RECOVERY_SUPERVISOR: '0',
     GIT_OPTIONAL_LOCKS: '0',
     GIT_CONFIG_NOSYSTEM: '1',
-    GIT_CONFIG_GLOBAL: '/dev/null',
+    GIT_CONFIG_GLOBAL: nullDevice,
   };
   const command = (executable, args, cwd = root) => {
-    const result = spawnSync(executable, args, { cwd, env, encoding: 'utf8', timeout: 30000 });
+    const result = spawnSync(executable, args, { cwd, env, encoding: 'utf8', timeout: process.platform === 'win32' ? 120000 : 60000, windowsHide: true });
     if (result.error) throw result.error;
     assert.equal(result.status, 0, `${path.basename(executable)} ${args[0]} failed:\n${result.stdout}\n${result.stderr}`);
     return result.stdout;
@@ -95,6 +101,7 @@ function main() {
     fs.writeFileSync(full, content);
   };
   console.log('Synthetic resume demo — no model calls or live authentication.');
+  let mainError = null;
   try {
     fs.mkdirSync(root);
     fs.mkdirSync(authHome);
@@ -104,12 +111,12 @@ function main() {
     fs.copyFileSync(path.join(skillRoot, 'scripts/prepare.mjs'), path.join(temporarySkill, 'scripts/prepare.mjs'));
     write('.gitignore', 'worker-calls.jsonl\n');
     write('fake-codex.mjs', fakeWorker);
-    fs.chmodSync(path.join(root, 'fake-codex.mjs'), 0o755);
+    if (process.platform !== 'win32') fs.chmodSync(path.join(root, 'fake-codex.mjs'), 0o755);
     write('checks/package-01.mjs', "import assert from 'node:assert/strict';\nimport { add } from '../add.mjs';\nassert.equal(add(2, 3), 5);\nassert.equal(add(-2, 2), 0);\n");
     write('checks/package-02.mjs', "import assert from 'node:assert/strict';\nimport { double } from '../double.mjs';\nassert.equal(double(4), 8);\nassert.equal(double(-3), -6);\n");
     command('git', ['init', '--quiet', '-b', 'main']);
     command('git', ['add', '.']);
-    command('git', ['-c', 'user.name=Synthetic demo', '-c', 'user.email=demo@example.invalid', '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgSign=false', 'commit', '--quiet', '-m', 'Synthetic baseline']);
+    command('git', ['-c', 'user.name=Synthetic demo', '-c', 'user.email=demo@example.invalid', '-c', `core.hooksPath=${nullDevice}`, '-c', 'commit.gpgSign=false', 'commit', '--quiet', '-m', 'Synthetic baseline']);
     const spec = {
       title: 'Synthetic resume demonstration',
       source: '# Request\n\nBuild two tiny arithmetic exports in a disposable repository.\n',
@@ -135,7 +142,7 @@ function main() {
     const relocated = path.join(container, 'relocated-project');
     fs.renameSync(root, relocated);
     root = relocated;
-    fs.rmSync(temporarySkill, { recursive: true });
+    fs.rmSync(temporarySkill, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
     console.log('1. Generated a plan, relocated it before execution, and removed its temporary skill copy.');
     const runner = (action, args) => command(process.execPath, [
       path.join(root, bundle, 'run.mjs'), action, ...args,
@@ -170,14 +177,27 @@ function main() {
     command(process.execPath, ['checks/package-02.mjs']);
     console.log('4. Resume skipped package 01 and ran package 02 only; the original receipt stayed unchanged.');
     console.log('5. Both arithmetic checks passed again against the final files.');
+  } catch (error) {
+    mainError = error;
+    throw error;
   } finally {
     const lock = path.join(root, '.codex-plan-runner', slug, 'runner.lock');
     if (fs.existsSync(lock)) {
-      throw new Error(`Fixture retained because runner ownership is unresolved: ${container}`);
+      if (!mainError) {
+        throw new Error(`Fixture retained because runner ownership is unresolved: ${container}`);
+      }
+      console.error(`Fixture retained because runner ownership is unresolved: ${container}`);
+    } else if (mainError) {
+      try {
+        fs.rmSync(container, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      } catch (cleanupError) {
+        console.error(`Temporary fixture cleanup failed after error: ${cleanupError.message}`);
+      }
+    } else {
+      fs.rmSync(container, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+      assert.equal(fs.existsSync(container), false, 'Temporary fixture cleanup must succeed');
+      console.log('6. Temporary repository and configuration removed.');
     }
-    fs.rmSync(container, { recursive: true, force: true });
-    assert.equal(fs.existsSync(container), false, 'Temporary fixture cleanup must succeed');
-    console.log('6. Temporary repository and configuration removed.');
   }
 }
 

@@ -2,19 +2,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
-import { spawn } from 'node:child_process';
 import { statePath, isolatedEnvironment } from './host-validation.mjs';
+import { canonicalPath, ensurePrivateDirectory, openPrivateFileForWrite, writeAtomicPrivateFile, writePrivateFileExclusive } from './platform-fs.mjs';
+import { inspectSavedProcessOwnership, probeProcessPresence, probeManagedGroupAbsent, reapManagedGroup, signalManagedGroup, spawnManagedProcess } from './platform-process.mjs';
 
-const HELPER = fileURLToPath(new URL('./host-validation-helper.mjs', import.meta.url));
+const HELPER = process.platform === 'win32' ? canonicalPath(fileURLToPath(new URL('./host-validation-helper.mjs', import.meta.url))) : fileURLToPath(new URL('./host-validation-helper.mjs', import.meta.url));
 const RECIPES = new Set(['npm-checks']);
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 export function writeHostJournal(file, value) {
-  const temporary = `${file}.${randomUUID()}.tmp`;
-  const fd = fs.openSync(temporary, 'wx', 0o600);
-  try { fs.writeFileSync(fd, JSON.stringify(value, null, 2) + '\n'); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
-  fs.renameSync(temporary, file);
+  writeAtomicPrivateFile(file, JSON.stringify(value, null, 2) + '\n', { unlinkTempOnError: false });
 }
 
 async function verifyHelperIdentity(journal, journalFile) {
@@ -22,7 +20,10 @@ async function verifyHelperIdentity(journal, journalFile) {
   if (!Number.isInteger(expected.pid) || expected.pid < 1 || expected.pid !== expected.pgid || expected.helper !== HELPER || expected.id !== journal.id) {
     throw new Error('Host process identity changed; refusing to signal an unrelated process.');
   }
-  try { process.kill(expected.pid, 0); } catch (error) { if (error.code === 'ESRCH') return false; throw error; }
+  if (process.platform === 'win32') {
+    const status = inspectSavedProcessOwnership(expected.pid, expected.process_identity);
+    if (status === 'absent' || status === 'reused-pid') return false;
+  } else if (!probeProcessPresence(expected.pid)) return false;
   const challenge = randomUUID();
   const request = journalFile.replace('-journal.json', '-control-request.json');
   const response = journalFile.replace('-journal.json', '-control-response.json');
@@ -32,56 +33,48 @@ async function verifyHelperIdentity(journal, journalFile) {
       const reply = JSON.parse(fs.readFileSync(response, 'utf8'));
       if (reply.id === journal.id && reply.challenge === challenge && reply.pid === expected.pid) return true;
     } catch (error) { if (error.code !== 'ENOENT') throw error; }
-    try { process.kill(expected.pid, 0); } catch (error) { if (error.code === 'ESRCH') return false; throw error; }
+    if (process.platform === 'win32') {
+      const status = inspectSavedProcessOwnership(expected.pid, expected.process_identity);
+      if (status === 'absent' || status === 'reused-pid') return false;
+    } else if (!probeProcessPresence(expected.pid)) return false;
     await sleep(25);
   }
   throw new Error('Host process did not answer its ownership challenge; refusing to signal an unknown process.');
 }
 
 async function groupExists(pid) {
-  // Darwin can report EPERM while a terminated group contains only zombies.
-  // Re-probe without signalling: only ESRCH proves absence. A persistent
-  // permission error or a still-live orphan group remains a hard stop.
-  const deadline = Date.now() + 1000;
-  while (true) {
-    try { process.kill(-pid, 0); return true; }
-    catch (error) {
-      if (error.code === 'ESRCH') return false;
-      if (error.code !== 'EPERM' || Date.now() >= deadline) throw error;
-    }
-    await sleep(25);
-  }
+  return probeManagedGroupAbsent(pid, { deadline: Date.now() + 1000, pollMs: 25 });
 }
 
 async function signalExitedHelperGroup(pid) {
-  if (!await groupExists(pid)) return;
-  try { process.kill(-pid, 'SIGKILL'); }
-  catch (error) {
-    if (error.code === 'ESRCH') return;
-    if (error.code !== 'EPERM') throw error;
-    // A terminated group can become unsignalable while Darwin reaps its last
-    // members. Permission denial is not absence: require a later ESRCH probe.
-    const deadline = Date.now() + 1000;
-    while (Date.now() < deadline) {
-      if (!await groupExists(pid)) return;
-      await sleep(25);
-    }
-    throw error;
-  }
-  for (let index = 0; index < 40 && await groupExists(pid); index++) await sleep(25);
-  if (await groupExists(pid)) throw new Error('Owned host process group remains after helper exit.');
+  return reapManagedGroup(pid, {
+    timeoutMs: 1000,
+    pollMs: 25,
+    retryAfterEperm: true,
+    survivedMessage: 'Owned host process group remains after helper exit.',
+  });
 }
 
 async function stopOwnedProcess(journal, journalFile) {
   if (!journal.process) return;
   const expected = journal.process;
   if (!await verifyHelperIdentity(journal, journalFile)) {
-    if (await groupExists(expected.pgid)) throw new Error('Orphan host process group has no verifiable leader; inspect it before resuming.');
+    if (process.platform !== 'win32' && await groupExists(expected.pgid)) throw new Error('Orphan host process group has no verifiable leader; inspect it before resuming.');
     return;
   }
-  try { process.kill(-expected.pgid, 'SIGTERM'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+  if (process.platform === 'win32') {
+    const request = journalFile.replace('-journal.json', '-control-request.json');
+    writeHostJournal(request, { id: journal.id, challenge: randomUUID(), action: 'stop' });
+    for (let index = 0; index < 80; index++) {
+      const status = inspectSavedProcessOwnership(expected.pid, expected.process_identity);
+      if (status === 'absent' || status === 'reused-pid') return;
+      await sleep(25);
+    }
+    throw new Error('Owned host process remains after cooperative cancellation.');
+  }
+  signalManagedGroup(expected.pgid, 'SIGTERM');
   await sleep(150);
-  try { process.kill(-expected.pgid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+  signalManagedGroup(expected.pgid, 'SIGKILL');
   for (let index = 0; index < 40 && await groupExists(expected.pgid); index++) await sleep(25);
   if (await groupExists(expected.pgid)) throw new Error('Owned host process group remains after cancellation.');
 }
@@ -121,7 +114,7 @@ function cleanData(journal) {
 /** Reconcile before retrying. Completed evidence is returned without executing
  * checks again. Unknown process or directory identity fails closed. */
 export async function reconcileAutomaticHostValidation({ root, journalFile, packageId, planHash, recipeId, onJournal = () => {} }) {
-  root = fs.realpathSync(root);
+  root = canonicalPath(root);
   const { file, journal } = validateJournal(root, journalFile);
   if ((packageId !== undefined && journal.package_id !== packageId) || (planHash !== undefined && journal.plan_hash !== planHash)
       || (recipeId !== undefined && journal.recipe_id !== recipeId)) throw new Error('Host journal does not match the expected package, plan or recipe.');
@@ -154,14 +147,14 @@ export async function reconcileAutomaticHostValidation({ root, journalFile, pack
 }
 
 export async function runAutomaticHostValidation({ root, packageId, planHash, outputDir, mutablePaths = [], recipeId, signal, onJournal = () => {}, timeoutMs = 65 * 60 * 1000 }) {
-  root = fs.realpathSync(root);
+  root = canonicalPath(root);
   if (!RECIPES.has(recipeId) || typeof packageId !== 'string' || !/^\d{2}$/.test(packageId)
       || typeof planHash !== 'string' || !/^[a-f0-9]{64}$/.test(planHash)) throw new Error('Unknown or unauthorized automatic host recipe.');
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error('Automatic host timeout must be positive.');
   if (signal != null && (typeof signal.aborted !== 'boolean' || typeof signal.addEventListener !== 'function'
       || typeof signal.removeEventListener !== 'function')) throw new Error('Automatic host cancellation requires an AbortSignal.');
   outputDir = statePath(root, outputDir);
-  fs.mkdirSync(outputDir, { recursive: true, mode: 0o700 });
+  ensurePrivateDirectory(outputDir);
   const id = randomUUID();
   const journalFile = statePath(root, path.join(outputDir, `host-${id}-journal.json`));
   const journal = { schema_version: 1, kind: 'automatic-host-validation', id, root, package_id: packageId,
@@ -173,23 +166,35 @@ export async function runAutomaticHostValidation({ root, packageId, planHash, ou
   if (signal?.aborted) { journal.interruption_reason = 'signal'; writeHostJournal(journalFile, journal); return reconcileAutomaticHostValidation({ root, journalFile, onJournal }); }
   // Persist directory ownership before a cancellable helper can mutate it.
   // A hard crash during these synchronous journal writes stays fail-closed.
-  fs.mkdirSync(journal.data_directory, { mode: 0o700 });
-  fs.writeFileSync(path.join(journal.data_directory, '.owner.json'), JSON.stringify({ id }), { flag: 'wx', mode: 0o600 });
+  ensurePrivateDirectory(journal.data_directory, { recursive: false });
+  writePrivateFileExclusive(path.join(journal.data_directory, '.owner.json'), JSON.stringify({ id }));
   const dataStat = fs.lstatSync(journal.data_directory);
   journal.data = { directory: journal.data_directory, id, device: dataStat.dev, inode: dataStat.ino };
   writeHostJournal(journalFile, journal);
-  const log = fs.openSync(path.join(outputDir, `host-${id}-helper.log`), 'wx', 0o600);
-  const child = spawn(process.execPath, [HELPER, journalFile, id], {
-    cwd: root, env: { ...isolatedEnvironment('<host-helper>'), PATH: process.env.PATH }, detached: true, shell: false,
-    stdio: ['ignore', log, log, 'ipc'],
+  const log = openPrivateFileForWrite(path.join(outputDir, `host-${id}-helper.log`));
+  const isWin = process.platform === 'win32';
+  const managed = spawnManagedProcess(process.execPath, [HELPER, journalFile, id], {
+    cwd: root, env: { ...isolatedEnvironment('<host-helper>'), PATH: process.env.PATH },
+    stdio: isWin ? ['pipe', 'pipe', 'pipe'] : ['ignore', log, log, 'ipc'],
   });
-  fs.closeSync(log);
+  const child = managed.child;
+  if (isWin) {
+    child.stdout.on('data', chunk => { try { fs.writeSync(log, chunk); } catch {} });
+    child.stderr.on('data', chunk => { try { fs.writeSync(log, chunk); } catch {} });
+  } else {
+    fs.closeSync(log);
+  }
   const ended = new Promise(resolve => { child.once('error', error => resolve({ error })); child.once('close', (code, childSignal) => resolve({ code, signal: childSignal })); });
   let cancellation, signalFailure, forceTimer;
   const signalGroup = childSignal => {
+    if (isWin) {
+      if (childSignal === 'SIGKILL') managed.forceKill();
+      else managed.requestStop({ graceMs: 200 });
+      return;
+    }
     if (!Number.isInteger(child.pid) || child.pid < 1) return;
-    try { process.kill(-child.pid, childSignal); }
-    catch (error) { if (error.code !== 'ESRCH') signalFailure ||= error; }
+    try { signalManagedGroup(child.pid, childSignal); }
+    catch (error) { signalFailure ||= error; }
   };
   const abort = reason => {
     cancellation ||= reason;
@@ -199,25 +204,44 @@ export async function runAutomaticHostValidation({ root, packageId, planHash, ou
   const onAbort = () => abort('signal');
   const timer = setTimeout(() => abort('timeout'), timeoutMs);
   signal?.addEventListener('abort', onAbort, { once: true });
-  child.once('spawn', () => {
-    try {
-      journal.process = { pid: child.pid, pgid: child.pid, helper: HELPER, id };
-      if (!Number.isInteger(child.pid)) throw new Error('Host helper process group identity unavailable.');
-      journal.phase = 'running'; writeHostJournal(journalFile, journal);
-      Promise.resolve().then(() => onJournal({ journalFile, ...journal })).then(() => {
-        if (!cancellation && child.connected) child.send({ start: true }, error => { if (error) abort('ipc-error'); });
-      }).catch(() => abort('journal-error'));
-    } catch { abort('identity-error'); }
-  });
+  if (isWin) {
+    managed.contained.then(info => {
+      try {
+        journal.process = { pid: info.pid, pgid: info.pid, process_identity: info.processIdentity, helper: HELPER, id };
+        journal.phase = 'running'; writeHostJournal(journalFile, journal);
+        Promise.resolve().then(() => onJournal({ journalFile, ...journal })).then(() => {
+          if (cancellation) { managed.abortBeforeResume(); return; }
+          managed.resume();
+          child.stdin.write(JSON.stringify({ start: true }) + '\n');
+        }).catch(() => { managed.abortBeforeResume(); abort('journal-error'); });
+      } catch { managed.abortBeforeResume(); abort('identity-error'); }
+    }).catch(() => abort('containment-error'));
+  } else {
+    child.once('spawn', () => {
+      try {
+        journal.process = { pid: child.pid, pgid: child.pid, helper: HELPER, id };
+        if (!Number.isInteger(child.pid)) throw new Error('Host helper process group identity unavailable.');
+        journal.phase = 'running'; writeHostJournal(journalFile, journal);
+        Promise.resolve().then(() => onJournal({ journalFile, ...journal })).then(() => {
+          if (!cancellation && child.connected) child.send({ start: true }, error => { if (error) abort('ipc-error'); });
+        }).catch(() => abort('journal-error'));
+      } catch { abort('identity-error'); }
+    });
+  }
   // An abort between the pre-spawn check and listener registration must still
   // cancel the gated helper before it is allowed to execute a command.
   if (signal?.aborted) onAbort();
   const result = await ended;
   clearTimeout(timer); clearTimeout(forceTimer);
   signal?.removeEventListener('abort', onAbort);
+  if (isWin) { try { fs.closeSync(log); } catch {} }
   // No descendants may survive a host helper. Its still-owned group is killed
   // immediately after exit, before any chance of restarting another helper.
-  if (child.pid) await signalExitedHelperGroup(child.pid);
+  if (isWin) {
+    if (!await managed.waitTreeAbsent(3000)) throw new Error('Owned host process group remains after helper exit.');
+  } else if (child.pid) {
+    await signalExitedHelperGroup(child.pid);
+  }
   const saved = JSON.parse(fs.readFileSync(journalFile, 'utf8'));
   if (cancellation || result.error || result.code !== 0) {
     saved.interruption_reason = cancellation || null;

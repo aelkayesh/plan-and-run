@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { createHash } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { assertNoSymlinkComponents, canonicalPath, ensurePrivateDirectory } from './platform-fs.mjs';
+import { isLockOwnerOrWorkerActive, probeProcessPresence, probeManagedGroupPresence, queryProcessIdentity } from './platform-process.mjs';
 
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const HASH = /^[a-f0-9]{64}$/;
@@ -12,12 +13,7 @@ const require = (ok, message) => { if (!ok) throw Object.assign(new Error(`Backg
 function safe(root, file) {
   file = path.resolve(file);
   require(file.startsWith(path.join(root, '.codex-plan-runner') + path.sep), 'ownership path escapes runner state');
-  let current = root;
-  for (const part of path.relative(root, file).split(path.sep)) {
-    current = path.join(current, part);
-    require(!fs.lstatSync(current, { throwIfNoEntry: false })?.isSymbolicLink(), 'ownership path contains a symlink');
-  }
-  return file;
+  return assertNoSymlinkComponents(root, file, { onSymlink: () => require(false, 'ownership path contains a symlink') });
 }
 function read(root, file) {
   safe(root, file);
@@ -28,17 +24,14 @@ function read(root, file) {
 }
 function alive(pid) {
   require(Number.isSafeInteger(pid) && pid > 1, 'invalid saved process identity');
-  try { process.kill(pid, 0); return true; }
-  catch (error) { if (error.code === 'ESRCH') return false; require(false, `process absence is unknown (${error.code}); no signal was sent`); }
+  try { return probeProcessPresence(pid); }
+  catch (error) { require(false, `process absence is unknown (${error.code}); no signal was sent`); }
 }
 // This is a fixed, read-only OS observation. The start time and full command
 // distinguish a still-finalizing owner from reuse of a historical PID.
 export function backgroundProcessIdentity(pid) {
   if (!alive(pid)) return null;
-  const result = spawnSync('/bin/ps', ['-p', String(pid), '-o', 'lstart=', '-o', 'command='], { encoding: 'utf8', shell: false, timeout: 3000, maxBuffer: 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
-  if (result.status === 1 && !result.error && !result.signal && !alive(pid)) return null;
-  if (result.error || result.signal || result.status !== 0 || !result.stdout.trim()) return null;
-  return hash(result.stdout.trim());
+  return queryProcessIdentity(pid);
 }
 function closedProcess(pid, identity, label) {
   if (pid === null || pid === undefined) return;
@@ -54,7 +47,7 @@ function validateWake(root, directory, session, own) {
   require(wake?.schema_version === 1 && wake.kind === 'background-wake' && UUID.test(wake.id || '')
     && wake.owner_pid === session.pid && wake.helper === '/usr/bin/caffeinate'
     && JSON.stringify(wake.args) === JSON.stringify(['-i', '-w', String(session.pid)])
-    && ['darwin', 'linux'].includes(wake.platform), 'wake owner/helper identity mismatch');
+    && ['darwin', 'linux', 'win32'].includes(wake.platform), 'wake owner/helper identity mismatch');
   require(session.wake?.id === wake.id && session.wake.journal_file === file && session.wake.platform === wake.platform, 'session/wake journal binding differs');
   if (own) return;
   require(wake.cleanup_verified === true && ['stopped', 'disabled', 'failed'].includes(wake.phase), 'wake cleanup remains unresolved');
@@ -68,7 +61,7 @@ function validateWake(root, directory, session, own) {
 
 /** Read-only. Never signals, deletes, adopts, repairs or starts any resource. */
 export function inspectBackgroundOwnership({ root, stateDir, planId = path.basename(stateDir), ownSession } = {}) {
-  root = fs.realpathSync(root); stateDir = safe(root, path.resolve(root, stateDir));
+  root = canonicalPath(root); stateDir = safe(root, path.resolve(root, stateDir));
   require(typeof planId === 'string' && /^[a-z0-9-]+$/.test(planId), 'invalid plan identity');
   const tree = safe(root, path.join(stateDir, 'background')), files = [], sessions = [];
   if (!fs.existsSync(tree)) { require(!ownSession, 'own controller session is missing'); return { files, sessions }; }
@@ -134,10 +127,10 @@ export function inspectBackgroundOwnership({ root, stateDir, planId = path.basen
 
 /** Serialize publication with the same guard used by foreground lock changes. */
 export function publishBackgroundSession({ root, stateDir, planId }, publish) {
-  root = fs.realpathSync(root); stateDir = safe(root, path.resolve(root, stateDir));
-  fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  root = canonicalPath(root); stateDir = safe(root, path.resolve(root, stateDir));
+  ensurePrivateDirectory(stateDir);
   const guard = safe(root, path.join(stateDir, 'lock-guard'));
-  try { fs.mkdirSync(guard, { mode: 0o700 }); }
+  try { ensurePrivateDirectory(guard, { recursive: false }); }
   catch (error) { if (error.code === 'EEXIST') require(false, 'another lock/admission operation is active'); throw error; }
   try {
     inspectBackgroundOwnership({ root, stateDir, planId });
@@ -145,8 +138,14 @@ export function publishBackgroundSession({ root, stateDir, planId }, publish) {
     if (fs.existsSync(lockFile)) {
       const lock = read(root, lockFile);
       require(lock.hostname === os.hostname() && UUID.test(lock.token || '') && Number.isSafeInteger(lock.pid) && lock.pid > 1, 'runner lock ownership is malformed');
-      require(!alive(lock.pid) && (!lock.worker_pid || !alive(lock.worker_pid)), 'runner lock is active; background publication is forbidden');
-      if (lock.worker_pid) { try { process.kill(-lock.worker_pid, 0); require(false, 'runner worker group is still active'); } catch (error) { if (error.code !== 'ESRCH') throw error; } }
+      require(lock.worker_pid === null || lock.worker_pid === undefined || (Number.isSafeInteger(lock.worker_pid) && lock.worker_pid > 1), 'runner lock worker ownership is malformed');
+      require(lock.worker_host_pid === null || lock.worker_host_pid === undefined || (Number.isSafeInteger(lock.worker_host_pid) && lock.worker_host_pid > 1), 'runner lock worker host ownership is malformed');
+      if (process.platform === 'win32') {
+        require(!isLockOwnerOrWorkerActive(lock), 'runner lock is active; background publication is forbidden');
+      } else {
+        require(!alive(lock.pid) && (!lock.worker_pid || !alive(lock.worker_pid)), 'runner lock is active; background publication is forbidden');
+        if (lock.worker_pid) { require(!probeManagedGroupPresence(lock.worker_pid), 'runner worker group is still active'); }
+      }
     }
     return publish();
   } finally { fs.rmdirSync(guard); }

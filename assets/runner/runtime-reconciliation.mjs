@@ -7,6 +7,8 @@ import { migrateRecoveryState, protectedArtifacts, snapshotRuntime } from './rec
 import { strictPlanArtifacts, runtimeTreeArtifacts, runtimeArtifact } from './runtime-artifacts.mjs';
 import { verifyUnattendedCleanup } from './unattended-cleanup.mjs';
 import { inspectBackgroundOwnership } from './background-ownership.mjs';
+import { canonicalPath, ensurePrivateDirectory, openPrivateFileForWrite } from './platform-fs.mjs';
+import { isLockOwnerOrWorkerActive } from './platform-process.mjs';
 
 const HASH = /^[a-f0-9]{64}$/;
 const digest = value => createHash('sha256').update(value).digest('hex');
@@ -14,10 +16,6 @@ const encode = value => JSON.stringify(value, null, 2) + '\n';
 const require = (condition, message) => { if (!condition) throw new Error(`Runtime reconciliation: ${message}`); };
 const json = file => JSON.parse(fs.readFileSync(file, 'utf8'));
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-const alive = pid => {
-  if (!Number.isInteger(pid) || pid === 0) return false;
-  try { process.kill(pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; }
-};
 
 function repositoryFile(root, relative, { optional = false } = {}) {
   require(typeof relative === 'string' && relative.length > 0, 'missing artifact path');
@@ -25,7 +23,7 @@ function repositoryFile(root, relative, { optional = false } = {}) {
   require(file.startsWith(root + path.sep), 'artifact escapes repository');
   const stat = fs.lstatSync(file, { throwIfNoEntry: false });
   if (!stat && optional) return file;
-  require(stat?.isFile() && fs.realpathSync(file).startsWith(root + path.sep), `artifact is missing or is not a regular repository file: ${relative}`);
+  require(stat?.isFile() && canonicalPath(file).startsWith(root + path.sep), `artifact is missing or is not a regular repository file: ${relative}`);
   return file;
 }
 function artifact(root, file, optional = false) {
@@ -33,14 +31,14 @@ function artifact(root, file, optional = false) {
   return { file: path.relative(root, file), sha256: fs.existsSync(file) ? digest(fs.readFileSync(file)) : null };
 }
 function privateDirectory(plan) {
-  require(fs.realpathSync(plan.stateDir) === plan.stateDir, 'state directory must not be a symlink');
+  require(canonicalPath(plan.stateDir) === plan.stateDir, 'state directory must not be a symlink');
   const directory = path.join(plan.stateDir, 'runtime-upgrades');
-  if (fs.existsSync(directory)) require(fs.lstatSync(directory).isDirectory() && fs.realpathSync(directory) === directory, 'upgrade directory must be a regular directory');
-  else fs.mkdirSync(directory, { mode: 0o700 });
+  if (fs.existsSync(directory)) require(fs.lstatSync(directory).isDirectory() && canonicalPath(directory) === directory, 'upgrade directory must be a regular directory');
+  else ensurePrivateDirectory(directory, { recursive: false });
   return directory;
 }
 function immutable(file, bytes) {
-  const fd = fs.openSync(file, 'wx', 0o600);
+  const fd = openPrivateFileForWrite(file);
   try { fs.writeFileSync(fd, bytes); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 }
 function ensureImmutable(file, bytes) {
@@ -52,7 +50,7 @@ function ensureImmutable(file, bytes) {
  * signalled, no fixture is removed and no abandoned record is adopted. */
 export function assertRuntimeIdle(plan, runtime) {
   const root = path.join(plan.root, '.codex-plan-runner'), plans = [];
-  require(fs.realpathSync(root) === root, 'runner state root must not be a symlink');
+  require(canonicalPath(root) === root, 'runner state root must not be a symlink');
   for (const name of fs.readdirSync(root).sort()) {
     const directory = path.join(root, name), stat = fs.lstatSync(directory);
     require(!stat.isSymbolicLink(), `runner state directory is a symlink: ${name}`);
@@ -61,8 +59,11 @@ export function assertRuntimeIdle(plan, runtime) {
     if (fs.existsSync(file) && directory !== plan.stateDir) {
       const owner = json(repositoryFile(plan.root, file));
       if (owner.runtime_directory && owner.runtime_directory !== runtime.directory) continue;
-      require(owner.hostname === os.hostname() && Number.isInteger(owner.pid) && owner.pid > 0 && typeof owner.token === 'string', `unrecognized runner lock: ${file}`);
-      require(!alive(owner.pid) && !alive(owner.worker_pid) && !alive(-owner.worker_pid), `another runner or worker may use this runtime: ${file}`);
+      require(owner.hostname === os.hostname() && Number.isSafeInteger(owner.pid) && owner.pid > 1 && typeof owner.token === 'string'
+        && (owner.worker_pid === null || owner.worker_pid === undefined || (Number.isSafeInteger(owner.worker_pid) && owner.worker_pid > 1))
+        && (owner.worker_host_pid === null || owner.worker_host_pid === undefined || (Number.isSafeInteger(owner.worker_host_pid) && owner.worker_host_pid > 1)),
+      `unrecognized runner lock: ${file}`);
+      require(!isLockOwnerOrWorkerActive(owner), `another runner or worker may use this runtime: ${file}`);
     }
     // Controllers may own a runtime before its plan lock or state exists.
     const background = inspectBackgroundOwnership({ root: plan.root, stateDir: directory, planId: name });
@@ -87,7 +88,7 @@ export function assertRuntimeIdle(plan, runtime) {
       const packages = {};
       const discover = folder => {
         if (!fs.existsSync(folder)) return;
-        require(fs.lstatSync(folder).isDirectory() && fs.realpathSync(folder) === folder, 'foreign resource tree is not canonical');
+        require(fs.lstatSync(folder).isDirectory() && canonicalPath(folder) === folder, 'foreign resource tree is not canonical');
         for (const entry of fs.readdirSync(folder).sort()) {
           const target = path.join(folder, entry), info = fs.lstatSync(target);
           require(!info.isSymbolicLink(), 'foreign resource tree contains a symlink');
@@ -135,7 +136,7 @@ function historicalArtifacts(plan) {
   const artifacts = [];
   const visit = directory => {
     if (!fs.existsSync(directory)) return;
-    require(fs.lstatSync(directory).isDirectory() && fs.realpathSync(directory).startsWith(plan.stateDir + path.sep), 'historical log directory is not regular');
+    require(fs.lstatSync(directory).isDirectory() && canonicalPath(directory).startsWith(plan.stateDir + path.sep), 'historical log directory is not regular');
     for (const name of fs.readdirSync(directory).sort()) {
       const file = path.join(directory, name);
       if (fs.lstatSync(file).isDirectory()) visit(file);

@@ -6,6 +6,7 @@ import {acceptanceForPackage} from './acceptance-policy.mjs';
 import {acceptanceExecutionContext} from './acceptance-adapters.mjs';
 import {publicProjection} from './background-control.mjs';
 import {redact} from './failure-report.mjs';
+import {assertNoSymlinkComponents,ensurePrivateDirectory,enforcePrivateDirectoryPermissions,writePrivateFileExclusive} from './platform-fs.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const fileHash = file => hash(fs.readFileSync(file));
@@ -13,12 +14,7 @@ const scrub = value => publicProjection(value);
 export function secureStatePath(root,file) {
   file=path.resolve(file);
   if(!file.startsWith(path.join(root,'.codex-plan-runner')+path.sep)) throw new Error('Report path must remain inside private runner state.');
-  let cursor=root;
-  for(const part of path.relative(root,file).split(path.sep)) {
-    cursor=path.join(cursor,part);
-    if(fs.lstatSync(cursor,{throwIfNoEntry:false})?.isSymbolicLink()) throw new Error('Runner state/report paths may not contain symlinks.');
-  }
-  return file;
+  return assertNoSymlinkComponents(root,file,{onSymlink:()=>{throw new Error('Runner state/report paths may not contain symlinks.');}});
 }
 export function sessionFor(root,stateDir,id,latest) {
   if(!id) return latest(stateDir,root);
@@ -27,15 +23,15 @@ export function sessionFor(root,stateDir,id,latest) {
 }
 export function writeCommandReport(plan,kind,body) {
   const directory=secureStatePath(plan.root,path.join(plan.stateDir,'reports'));
-  fs.mkdirSync(directory,{recursive:true,mode:0o700});
-  for(const file of [path.join(plan.root,'.codex-plan-runner'),plan.stateDir,directory]) fs.chmodSync(file,0o700);
+  ensurePrivateDirectory(directory);
+  for(const file of [path.join(plan.root,'.codex-plan-runner'),plan.stateDir,directory]) enforcePrivateDirectoryPermissions(file);
   const id=randomUUID(),file=path.join(directory,`${kind}-${id}.json`);
   const report=scrub({schema_version:1,id,kind,plan_id:plan.manifest.plan_id,recorded_at:new Date().toISOString(),...body,report_file:file});
-  fs.writeFileSync(file,JSON.stringify(report,null,2)+'\n',{flag:'wx',mode:0o600});
-  fs.writeFileSync(file.replace(/\.json$/,'.txt'),`${plan.manifest.plan_id}: ${kind}\n${JSON.stringify(report,null,2)}\n`,{flag:'wx',mode:0o600});
+  writePrivateFileExclusive(file,JSON.stringify(report,null,2)+'\n');
+  writePrivateFileExclusive(file.replace(/\.json$/,'.txt'),`${plan.manifest.plan_id}: ${kind}\n${JSON.stringify(report,null,2)}\n`);
   return report;
 }
-const executionOptions = options => Object.fromEntries(Object.entries({...options,command:'resume'}).filter(([key])=>!['json','session'].includes(key)).sort(([a],[b])=>a.localeCompare(b)));
+const executionOptions = (options, root) => Object.fromEntries(Object.entries({...options,command:'resume',...(root?{repo:root}:{})}).filter(([key])=>!['json','session'].includes(key)).sort(([a],[b])=>a.localeCompare(b)));
 export function startupIdentity(plan,runtime,options,selected,readiness=null) {
   const source=snapshotSource(plan.root);
   const bindingFiles=runtime.files.map(([file,sha256])=>({file:path.resolve(runtime.directory,file),sha256}));
@@ -43,7 +39,7 @@ export function startupIdentity(plan,runtime,options,selected,readiness=null) {
   return {plan_id:plan.manifest.plan_id,root:plan.root,plan_hash:plan.planHash,runtime_hash:runtime.hash,policy_hash:plan.recoveryPolicy.hash,
     source_sha256:source.sha256,dependencies_sha256:snapshotDependencies(plan.root).sha256,
     state_sha256:fs.existsSync(plan.stateFile)?fileHash(plan.stateFile):null,
-    options:executionOptions(options),selected,preflight:readiness,binding_files:bindingFiles};
+    options:executionOptions(options,plan.root),selected,preflight:readiness,binding_files:bindingFiles};
 }
 export function assertStartupIdentity(plan,runtime,options,expected,readiness) {
   const current=startupIdentity(plan,runtime,options,expected.selected,readiness);

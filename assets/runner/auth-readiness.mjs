@@ -3,6 +3,8 @@ import path from 'node:path';
 import os from 'node:os';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { resolveExecutable } from './platform-process.mjs';
+import { canonicalPath } from './platform-fs.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const ownObject = value => value && typeof value === 'object' && !Array.isArray(value);
@@ -110,11 +112,7 @@ function merge(a, b) {
 }
 function executableIdentity(bin, root, env) {
   check(typeof bin === 'string' && bin && !bin.includes('\0'), 'A Codex executable is required for local authentication preflight.');
-  const candidates = bin.includes(path.sep) ? [path.resolve(root, bin)] : (env.PATH || '').split(path.delimiter).map(dir => path.resolve(dir, bin));
-  for (const file of candidates) {
-    try { fs.accessSync(file, fs.constants.X_OK); if (!fs.statSync(file).isFile()) continue; const resolved = fs.realpathSync(file); return {path:resolved,sha256:hash(fs.readFileSync(resolved))}; } catch {}
-  }
-  throw new Error('The selected Codex executable is unavailable; install or select it outside this runner before retrying.');
+  return resolveExecutable(bin, { root, env, missingMessage: 'The selected Codex executable is unavailable; install or select it outside this runner before retrying.' });
 }
 function localConfiguration({root,profile,env,systemConfig}) {
   const home = path.resolve(env.CODEX_HOME || path.join(os.homedir(), '.codex'));
@@ -245,7 +243,7 @@ function probeAzureCliCommandAuthentication({auth,root,env=process.env}) {
 export function probeLocalAuthentication({codexBin='codex',profile,root=process.cwd(),timeoutMs=10000,env=process.env,systemConfig} = {}) {
   const base = {schema_version:1,kind:'local-authentication',ready:false,remote_verified:false};
   try {
-    root = fs.realpathSync(root);
+    root = canonicalPath(root);
     check(Number.isSafeInteger(timeoutMs) && timeoutMs > 0 && timeoutMs <= 60000, 'Invalid local authentication probe timeout.');
     base.executable = executableIdentity(codexBin, root, env);
     const resolved = localConfiguration({root,profile,env,systemConfig});
@@ -283,7 +281,9 @@ export function probeLocalAuthentication({codexBin='codex',profile,root=process.
     }
     // --profile is rejected by login status on current Codex. Only the resolved
     // local auth storage/method settings are forwarded; no provider is changed.
-    const result = spawnSync(base.executable.path,args,{cwd:root,env,encoding:'utf8',input:'',timeout:timeoutMs,maxBuffer:256*1024,stdio:['pipe','pipe','pipe']});
+    const spawnCmd = base.executable.spawnCommand || base.executable.path;
+    const spawnArgs = [...(base.executable.spawnArgsPrefix || []), ...args];
+    const result = spawnSync(spawnCmd,spawnArgs,{cwd:root,env,encoding:'utf8',input:'',timeout:timeoutMs,maxBuffer:256*1024,stdio:['pipe','pipe','pipe'],windowsHide:true});
     check(!result.error && result.status === 0,
       result.error?.code === 'ETIMEDOUT' ? 'Local Codex login status timed out; inspect local authentication before retrying.' : 'Local Codex login status failed; inspect the selected authentication and CLI configuration before retrying.');
     const output = `${result.stdout || ''}\n${result.stderr || ''}`;

@@ -3,6 +3,9 @@ import path from 'node:path';
 import os from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { canonicalPath, ensurePrivateDirectory, enforcePrivateDirectoryPermissions, openPrivateFileForWrite, writePrivateFileExclusive } from './platform-fs.mjs';
+import { signalManagedGroup } from './platform-process.mjs';
+import { runWindowsCommandInJob } from './windows-bridge.mjs';
 
 const COMMANDS = [['npm', 'test'], ['npm', 'run', 'check']];
 const HASH = /^[a-f0-9]{64}$/;
@@ -13,13 +16,13 @@ const jsonDigest = value => digest(JSON.stringify(value));
 
 function git(root, ...args) {
   return execFileSync('git', ['-C', root, ...args], {
-    encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 32 * 1024 * 1024
+    encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 32 * 1024 * 1024, windowsHide: true
   });
 }
 
 function repository(root) {
-  const real = fs.realpathSync(root);
-  if (fs.realpathSync(git(real, 'rev-parse', '--show-toplevel').trim()) !== real) {
+  const real = canonicalPath(root);
+  if (canonicalPath(git(real, 'rev-parse', '--show-toplevel').trim()) !== real) {
     throw new Error('Host validation requires the Git working-tree root.');
   }
   return real;
@@ -49,7 +52,7 @@ export function statePath(root, candidate, { existing = false } = {}) {
   if (!resolved.startsWith(stateRoot + path.sep)) throw new Error('Host validation artifacts must be inside repository .codex-plan-runner.');
   for (let current = stateRoot; ; ) {
     if (fs.existsSync(current)) {
-      const real = fs.realpathSync(current);
+      const real = canonicalPath(current);
       if (!within(stateRoot, real)) throw new Error('Host validation artifact symlink escapes private runner state.');
     } else if (fs.lstatSync(current, { throwIfNoEntry: false })) {
       throw new Error('Host validation artifact contains a broken symlink.');
@@ -94,7 +97,7 @@ export function snapshotSource(root, mutablePaths = []) {
     if (!file.startsWith(root + path.sep)) throw new Error('Source inventory path escapes repository.');
     const stat = fs.lstatSync(file, { throwIfNoEntry: false });
     if (!stat) return { path: relative, kind: 'deleted', sha256: null };
-    if (!within(root, fs.realpathSync(file))) throw new Error(`Source symlink escapes repository: ${relative}`);
+    if (!within(root, canonicalPath(file))) throw new Error(`Source symlink escapes repository: ${relative}`);
     if (stat.isSymbolicLink()) {
       if (!fs.statSync(file).isFile()) throw new Error(`Unsupported source symlink: ${relative}`);
       return { path: relative, kind: 'symlink', target: fs.readlinkSync(file), sha256: fileHash(file) };
@@ -108,11 +111,14 @@ export function snapshotSource(root, mutablePaths = []) {
 
 function npmCli() {
   const candidates = (process.env.PATH || '').split(path.delimiter).filter(Boolean).map(dir => path.join(dir, 'npm'));
-  candidates.push(path.resolve(path.dirname(process.execPath), '../lib/node_modules/npm/bin/npm-cli.js'),
-    '/usr/local/lib/node_modules/npm/bin/npm-cli.js', '/opt/homebrew/lib/node_modules/npm/bin/npm-cli.js');
+  candidates.push(
+    path.resolve(path.dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js'),
+    path.resolve(path.dirname(process.execPath), '../lib/node_modules/npm/bin/npm-cli.js'),
+    '/usr/local/lib/node_modules/npm/bin/npm-cli.js', '/opt/homebrew/lib/node_modules/npm/bin/npm-cli.js',
+  );
   for (const candidate of candidates) {
     try {
-      const file = fs.realpathSync(candidate);
+      const file = canonicalPath(candidate);
       if (!fs.statSync(file).isFile()) continue;
       const fd = fs.openSync(file, 'r');
       const buffer = Buffer.alloc(256);
@@ -143,13 +149,13 @@ function summary(evidence) {
     + `. Source ${evidence.source.sha256.slice(0, 12)}.`;
 }
 
-export function captureHostValidation({ root, packageId, planHash, outputDir, mutablePaths = [], recipeId, automatic = null, onJournal = () => {} }) {
+export function captureHostValidation({ root, packageId, planHash, outputDir, mutablePaths = [], recipeId, automatic = null, onJournal = () => {}, timeoutMs = TIMEOUT_MS }) {
   root = repository(root);
   identity(packageId, planHash);
   if (recipeId !== 'npm-checks') throw new Error('Unknown or unauthorized host recipe.');
   if (automatic && automatic.recipeId !== recipeId) throw new Error('Automatic host recipe does not match capture recipe.');
   outputDir = statePath(root, outputDir);
-  fs.mkdirSync(outputDir, { recursive: true, mode: 0o700 });
+  ensurePrivateDirectory(outputDir);
   const npm = npmCli();
   const source = snapshotSource(root, mutablePaths);
   const createdAt = new Date().toISOString();
@@ -167,25 +173,34 @@ export function captureHostValidation({ root, packageId, planHash, outputDir, mu
     }
     onJournal({ data: automatic.data });
   }
-  fs.chmodSync(dataDirectory, 0o700);
+  enforcePrivateDirectoryPermissions(dataDirectory);
   const hostContext = automatic ? snapshotHostContext(root) : null;
   const env = isolatedEnvironment(dataDirectory);
   const run = (argv, index, environment = env) => {
     const logFile = statePath(root, path.join(outputDir, `${prefix}-${index + 1}.log`));
-    const fd = fs.openSync(logFile, 'wx', 0o600);
     onJournal({ check: { index, argv, log_file: path.relative(root, logFile), phase: 'pending' } });
     let result;
-    try {
-      result = spawnSync(process.execPath, [npm, ...argv.slice(1)], {
-        cwd: root, env: environment, shell: false, detached: !automatic, stdio: ['ignore', fd, fd], timeout: TIMEOUT_MS, killSignal: 'SIGKILL'
+    if (process.platform === 'win32') {
+      // Every Windows host-validation command runs inside an isolated Win32 Job Object
+      // with creation-time private log ACL, bounded timeout, atomic tree termination,
+      // and verified ActiveProcesses === 0 before continuing or emitting evidence.
+      result = runWindowsCommandInJob(process.execPath, [npm, ...argv.slice(1)], {
+        cwd: root, env: environment, logFile, timeoutMs,
       });
-      // npm scripts may create test workers. Clean the isolated process group
-      // after exit/timeout so surviving descendants cannot affect later checks.
-      if (result.pid && !automatic) {
-        try { process.kill(-result.pid, 'SIGKILL'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
-      }
-      if (result.error) fs.writeSync(fd, `\nHost validation process error: ${result.error.code || 'UNKNOWN'}\n`);
-    } finally { fs.closeSync(fd); }
+    } else {
+      const fd = openPrivateFileForWrite(logFile);
+      try {
+        result = spawnSync(process.execPath, [npm, ...argv.slice(1)], {
+          cwd: root, env: environment, shell: false, detached: !automatic, stdio: ['ignore', fd, fd], timeout: timeoutMs, killSignal: 'SIGKILL',
+        });
+        // npm scripts may create test workers. Clean the isolated process group
+        // after exit/timeout so surviving descendants cannot affect later checks.
+        if (result.pid && !automatic) {
+          signalManagedGroup(result.pid, 'SIGKILL');
+        }
+        if (result.error) fs.writeSync(fd, `\nHost validation process error: ${result.error.code || 'UNKNOWN'}\n`);
+      } finally { fs.closeSync(fd); }
+    }
     return { command: argv.join(' '), argv: [...argv], exit_code: Number.isInteger(result.status) ? result.status : null,
       signal: result.signal || null, passed: result.status === 0 && !result.error && !result.signal,
       log_file: path.relative(root, logFile), log_sha256: fileHash(logFile),
@@ -206,7 +221,7 @@ export function captureHostValidation({ root, packageId, planHash, outputDir, mu
     ...(hostContext ? { host_context: hostContext, automatic: { id: automatic.id, recipe_id: automatic.recipeId, cleanup_verified: false } } : {}) };
   const file = statePath(root, path.join(outputDir, `${prefix}-host-validation.json`));
   if (automatic) onJournal({ phase: 'evidence_pending', evidence_file: file });
-  fs.writeFileSync(file, JSON.stringify(evidence, null, 2) + '\n', { flag: 'wx', mode: 0o600 });
+  writePrivateFileExclusive(file, JSON.stringify(evidence, null, 2) + '\n');
   return { file, evidence, summary: summary(evidence) };
 }
 
@@ -261,7 +276,7 @@ export function snapshotDependencies(root) {
     const stat = fs.lstatSync(file, { throwIfNoEntry: false });
     if (!stat) return;
     const entry = { path: relative, mode: stat.mode, inode: stat.ino };
-    const real = fs.realpathSync(file);
+    const real = canonicalPath(file);
     const target = stat.isSymbolicLink() ? fs.statSync(real) : stat;
     if (!target.isDirectory()) Object.assign(entry, { size: stat.size, mtime_ms: stat.mtimeMs, ctime_ms: stat.ctimeMs });
     if (stat.isSymbolicLink()) { entry.target = fs.readlinkSync(file); entry.target_metadata = [real, target.mode, target.ino, ...(target.isDirectory() ? [] : [target.size, target.mtimeMs, target.ctimeMs])]; }

@@ -6,39 +6,31 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { redact } from './failure-report.mjs';
 import { startOwnedWake } from './owned-wake.mjs';
 import { backgroundProcessIdentity, publishBackgroundSession } from './background-ownership.mjs';
+import { assertNoSymlinkComponents, canonicalPath, ensurePrivateDirectory, openPrivateFileForWrite, readPrivateRegularBytes, writeAtomicPrivateFile, writePrivateFileExclusive } from './platform-fs.mjs';
+import { inspectSavedProcessOwnership, probeProcessPresence } from './platform-process.mjs';
 
-const ownDirectory = path.dirname(fileURLToPath(import.meta.url));
+const ownDirectory = process.platform === 'win32' ? canonicalPath(path.dirname(fileURLToPath(import.meta.url))) : path.dirname(fileURLToPath(import.meta.url));
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const hashPattern = /^[a-f0-9]{64}$/;
-const digest = file => createHash('sha256').update(privateBytes(file)).digest('hex');
+const digest = file => createHash('sha256').update(regularBytes(file)).digest('hex');
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 const terminal = new Set(['completed', 'incomplete', 'interrupted', 'failed', 'blocked']);
 
 function contained(root, file) {
   file = path.resolve(file);
   if (!file.startsWith(root + path.sep)) throw new Error('Background path escapes repository.');
-  let next = root;
-  for (const part of path.relative(root, file).split(path.sep)) {
-    next = path.join(next, part);
-    const item = fs.lstatSync(next, { throwIfNoEntry: false });
-    if (item?.isSymbolicLink()) throw new Error('Background paths may not contain symlinks.');
-  }
-  return file;
+  return assertNoSymlinkComponents(root, file, { onSymlink: () => { throw new Error('Background paths may not contain symlinks.'); } });
 }
 function regular(file) {
   const stat = fs.lstatSync(file);
   if (!stat.isFile() || stat.nlink !== 1) throw new Error('Background artifacts must be private regular files, not links.');
   return file;
 }
+function regularBytes(file) {
+  return readPrivateRegularBytes(file, { errorMessage: 'Background artifacts must be private regular files, not links.', requireAcl: false });
+}
 function privateBytes(file) {
-  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
-  try {
-    const stat = fs.fstatSync(fd);
-    // A concurrent atomic rename can unlink this already opened inode. Its
-    // complete snapshot stays valid; hard links and non-files never do.
-    if (!stat.isFile() || stat.nlink > 1) throw new Error('Background artifacts must be private regular files, not links.');
-    return fs.readFileSync(fd);
-  } finally { fs.closeSync(fd); }
+  return readPrivateRegularBytes(file, { errorMessage: 'Background artifacts must be private regular files, not links.' });
 }
 function atomic(file, value) {
   const marker = path.sep + '.codex-plan-runner' + path.sep;
@@ -46,23 +38,26 @@ function atomic(file, value) {
   if (offset < 1) throw new Error('Background writes require an owned runner state path.');
   contained(file.slice(0, offset), file);
   if (fs.existsSync(file)) regular(file);
-  const temporary = file + '.' + randomUUID() + '.tmp';
-  const fd = fs.openSync(temporary, 'wx', 0o600);
-  try { fs.writeFileSync(fd, typeof value === 'string' ? value : JSON.stringify(value, null, 2) + '\n'); fs.fsyncSync(fd); }
-  finally { fs.closeSync(fd); }
-  fs.renameSync(temporary, file);
+  writeAtomicPrivateFile(file, typeof value === 'string' ? value : JSON.stringify(value, null, 2) + '\n', { unlinkTempOnError: false });
 }
 function read(file) { return JSON.parse(privateBytes(file).toString('utf8')); }
 function exists(pid) {
   if (!Number.isSafeInteger(pid) || pid < 1) return false;
-  try { process.kill(pid, 0); return true; }
-  catch (error) { if (error.code === 'ESRCH') return false; throw error; }
+  return probeProcessPresence(pid);
+}
+function leaderAlive(pid, expectedIdentity = null) {
+  if (!Number.isSafeInteger(pid) || pid < 1) return false;
+  if (process.platform === 'win32') {
+    const status = inspectSavedProcessOwnership(pid, expectedIdentity);
+    return status === 'live-owned' || status === 'unresolved';
+  }
+  return exists(pid);
 }
 function paths(sessionFile) {
   sessionFile = path.resolve(sessionFile);
   const session = read(sessionFile);
   if (!uuid.test(session.id || '') || !uuid.test(session.owner || '') || session.schema_version !== 1) throw new Error('Invalid background identity.');
-  const root = fs.realpathSync(session.root);
+  const root = canonicalPath(session.root);
   if (root !== session.root || path.basename(path.dirname(sessionFile)) !== session.id || path.basename(sessionFile) !== 'session.json') throw new Error('Background session location mismatch.');
   contained(root, sessionFile);
   const directory = path.dirname(sessionFile);
@@ -115,20 +110,21 @@ export function inspectBackground(sessionFile) {
         || result.pid !== s.pid) throw new Error('Background final result identity or completion mismatch.');
     return project(s, { ...result, session_file: p.file, result_file: p.result, report_file: path.join(p.directory, 'result.txt') });
   }
-  const pid = trackedPid(p), live = exists(pid);
+  const pid = trackedPid(p), live = leaderAlive(pid, pid === s.pid ? s.process_identity : null);
   return project(s, { pid, phase: live ? (terminal.has(s.phase) ? 'finalizing' : s.phase) : 'unresolved', process_alive: live, ownership_verified: false,
     diagnostic: live ? null : 'No final receipt and no live recorded leader; inspect owned lock and descendants before resuming.',
     session_file: p.file, result_file: p.result, report_file: path.join(p.directory, 'result.txt') });
 }
 
 export function latestBackground(stateDir, root) {
-  root = fs.realpathSync(root); stateDir = contained(root, path.resolve(root, stateDir));
+  root = canonicalPath(root); stateDir = contained(root, path.resolve(root, stateDir));
   const directory = contained(root, path.join(stateDir, 'background'));
   if (!fs.existsSync(directory)) return null;
   const sessions = fs.readdirSync(directory).filter(name => uuid.test(name)).map(name => {
     const file = contained(root, path.join(directory, name, 'session.json'));
     const p = paths(file);
-    return { file, created: p.session.created_at, active: !fs.existsSync(p.result) && exists(trackedPid(p)), ready: Boolean(p.session.ready_at) };
+    const pid = trackedPid(p);
+    return { file, created: p.session.created_at, active: !fs.existsSync(p.result) && leaderAlive(pid, pid === p.session.pid ? p.session.process_identity : null), ready: Boolean(p.session.ready_at) };
   });
   sessions.sort((a, b) => Number(b.active) - Number(a.active) || String(b.created).localeCompare(String(a.created)) || Number(b.ready) - Number(a.ready));
   return sessions[0]?.file || null;
@@ -151,7 +147,7 @@ function validateBinding(identity) {
 }
 
 export async function launchBackground({ root, stateDir, moduleFile, args = {}, identity, readinessMs = 5000 }) {
-  root = fs.realpathSync(root);
+  root = canonicalPath(root);
   stateDir = contained(root, path.resolve(root, stateDir));
   if (!stateDir.startsWith(path.join(root, '.codex-plan-runner') + path.sep)) throw new Error('Background state must be under runner state.');
   moduleFile = contained(root, path.resolve(root, moduleFile)); regular(moduleFile);
@@ -163,12 +159,12 @@ export async function launchBackground({ root, stateDir, moduleFile, args = {}, 
   const session = { schema_version: 1, id, owner, root, identity, module_file: moduleFile, module_sha256: digest(moduleFile),
     args, phase: 'starting', pid: null, created_at: new Date().toISOString() };
   publishBackgroundSession({ root, stateDir, planId: identity.plan_id }, () => {
-    fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+    ensurePrivateDirectory(directory);
     atomic(sessionFile, session);
   });
-  const output = fs.openSync(path.join(directory, 'raw.log'), 'wx', 0o600);
+  const output = openPrivateFileForWrite(path.join(directory, 'raw.log'));
   const child = spawn(process.execPath, [path.join(ownDirectory, 'background-child.mjs'), sessionFile],
-    { cwd: root, env: process.env, detached: true, stdio: ['ignore', output, output] });
+    { cwd: root, env: process.env, detached: true, windowsHide: true, stdio: ['ignore', output, output] });
   fs.closeSync(output);
   try { await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); }); }
   catch (error) {
@@ -200,7 +196,7 @@ async function challenge(sessionFile, action, timeoutMs) {
   // that claim instead of confusing slow import with an absent process.
   while (p.session.pid === null && exists(trackedPid(p)) && Date.now() < claimDeadline) { await delay(25); p = paths(sessionFile); }
   if (terminal.has(p.session.phase) || fs.existsSync(p.result)) return inspectBackground(sessionFile);
-  if (!exists(p.session.pid)) throw new Error('Background leader is absent or has not claimed ownership; refusing unknown cleanup.');
+  if (!leaderAlive(p.session.pid, p.session.process_identity)) throw new Error('Background leader is absent or has not claimed ownership; refusing unknown cleanup.');
   atomic(p.control, { schema_version: 1, id: p.session.id, owner: p.session.owner, challenge: id, action });
   const until = Date.now() + timeoutMs;
   while (Date.now() < until) {
@@ -210,7 +206,7 @@ async function challenge(sessionFile, action, timeoutMs) {
       if (response.id === p.session.id && response.owner === p.session.owner && response.challenge === id
           && response.pid === p.session.pid && response.action === action) return publicProjection(response, [p.session.owner]);
     }
-    if (!exists(p.session.pid)) throw new Error('Background leader vanished before ownership was verified.');
+    if (!leaderAlive(p.session.pid, p.session.process_identity)) throw new Error('Background leader vanished before ownership was verified.');
     await delay(25);
   }
   throw new Error('Background process did not answer fresh ownership challenge; no signal was sent.');
@@ -220,12 +216,13 @@ export async function stopBackground(sessionFile, { timeoutMs = 10000 } = {}) {
   if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw new Error('Stop deadline must be positive.');
   const finished = async result => {
     if (!result.cleanup_verified) throw new Error('Final result has unresolved cleanup; inspect owned resources.');
+    const expectedIdentity = paths(sessionFile).session.process_identity || null;
     const deadline = Date.now() + timeoutMs;
-    while (exists(result.pid) && Date.now() < deadline) await delay(25);
-    if (exists(result.pid)) throw new Error('Final cleanup is recorded but leader exit remains unverified.');
+    while (leaderAlive(result.pid, expectedIdentity) && Date.now() < deadline) await delay(25);
+    if (leaderAlive(result.pid, expectedIdentity)) throw new Error('Final cleanup is recorded but leader exit remains unverified.');
     return { ...result, leader_exit_verified: true };
   };
-  const response = await challenge(sessionFile, 'stop', Math.min(timeoutMs, 1500));
+  const response = await challenge(sessionFile, 'stop', Math.min(timeoutMs, process.platform === 'win32' ? 10000 : 1500));
   if (terminal.has(response.phase)) return finished(response);
   // A challenged controller aborts itself. No saved PID ever authorizes kill.
   const until = Date.now() + timeoutMs;
@@ -258,10 +255,11 @@ export async function runBackgroundChild(sessionFile) {
   const p = paths(sessionFile), s = p.session;
   if (s.phase !== 'starting' || s.pid !== null || fs.existsSync(p.result)) throw new Error('Background session already claimed.');
   const claim = contained(s.root, path.join(p.directory, 'claim.json'));
-  fs.writeFileSync(claim, JSON.stringify({ id: s.id, owner: s.owner, pid: process.pid }), { flag: 'wx', mode: 0o600 });
+  writePrivateFileExclusive(claim, JSON.stringify({ id: s.id, owner: s.owner, pid: process.pid }));
   const controller = new AbortController();
   let requestId, ready = false, stopped = false, controlError, wake, wakeError, wakeStartupCleanup = true;
-  s.pid = process.pid; s.process_identity = backgroundProcessIdentity(process.pid); s.phase = 'starting'; atomic(p.file, s);
+  s.pid = process.pid; s.process_identity = backgroundProcessIdentity(process.pid);
+  s.phase = 'starting'; atomic(p.file, s);
   const stop = () => { stopped = true; controller.abort(); };
   const ignoreHup = () => {};
   process.on('SIGTERM', stop); process.on('SIGINT', stop); process.on('SIGHUP', ignoreHup);
@@ -278,6 +276,7 @@ export async function runBackgroundChild(sessionFile) {
   }, 25);
   let code = 1, accepted = false, cleanupVerified = false, summary = {}, error;
   try {
+    if (process.platform === 'win32' && !s.process_identity) throw new Error('Could not establish background controller process birth identity.');
     if (digest(contained(s.root, s.module_file)) !== s.module_sha256) throw new Error('Reviewed background entry changed.');
     validateBinding(s.identity);
     const module = await import(pathToFileURL(s.module_file).href);
